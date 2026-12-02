@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::backend::wgpu::{OFFSET_ALIGN_BYTES, PooledBuffer, WgpuContext};
 use crate::device::Device;
-use crate::dtype::{DType, Q4};
+use crate::dtype::{DType, Q4, Q8, Q40};
 use crate::error::{ForgeError, Result};
 use crate::shape::Shape;
 
@@ -99,32 +99,73 @@ impl Tensor {
         })
     }
 
-    pub fn from_q4(q: &Q4, shape: impl Into<Shape>, device: &Device) -> Result<Tensor> {
-        let shape = shape.into();
-        if shape.numel() != q.numel() {
-            return Err(ForgeError::Shape(format!(
-                "q4 length {} does not match shape {shape}",
-                q.numel()
-            )));
-        }
+    fn from_quant_words(
+        words: &[u32],
+        dequant: impl FnOnce() -> Vec<f32>,
+        shape: Shape,
+        dtype: DType,
+        device: &Device,
+    ) -> Result<Tensor> {
         match device {
-            Device::Cpu => Tensor::from_f32(&q.dequant(), shape, device),
+            Device::Cpu => Tensor::from_f32(&dequant(), shape, device),
             Device::Wgpu(ctx) => Ok(Tensor {
                 storage: Storage::Wgpu(WgpuStorage {
                     ctx: ctx.clone(),
-                    buf: Arc::new(ctx.upload(bytemuck::cast_slice(q.blocks()))),
+                    buf: Arc::new(ctx.upload(bytemuck::cast_slice(words))),
                     offset: 0,
                 }),
                 shape,
-                dtype: DType::Q4,
+                dtype,
             }),
         }
+    }
+
+    fn check_numel(kind: &str, numel: usize, shape: &Shape) -> Result<()> {
+        if shape.numel() != numel {
+            return Err(ForgeError::Shape(format!(
+                "{kind} length {numel} does not match shape {shape}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn from_q4(q: &Q4, shape: impl Into<Shape>, device: &Device) -> Result<Tensor> {
+        let shape = shape.into();
+        Self::check_numel("q4", q.numel(), &shape)?;
+        Self::from_quant_words(q.blocks(), || q.dequant(), shape, DType::Q4, device)
+    }
+
+    pub fn from_q8(q: &Q8, shape: impl Into<Shape>, device: &Device) -> Result<Tensor> {
+        let shape = shape.into();
+        Self::check_numel("q8", q.numel(), &shape)?;
+        Self::from_quant_words(q.blocks(), || q.dequant(), shape, DType::Q8, device)
+    }
+
+    pub fn from_q40(q: &Q40, shape: impl Into<Shape>, device: &Device) -> Result<Tensor> {
+        let shape = shape.into();
+        if shape.rank() != 2 || shape.numel() != q.numel() || shape.dim(1) != q.cols() {
+            return Err(ForgeError::Shape(format!(
+                "q4_0 {}x{} does not match shape {shape}",
+                q.rows(),
+                q.cols()
+            )));
+        }
+        Self::from_quant_words(q.words(), || q.dequant(), shape, DType::Q40, device)
     }
 
     fn host_f32(&self, bytes: &[u8]) -> Vec<f32> {
         match self.dtype {
             DType::Q4 => {
                 Q4::from_blocks(self.shape.numel(), bytemuck::pod_collect_to_vec(bytes)).dequant()
+            }
+            DType::Q40 => Q40::from_words(
+                self.shape.dim(0),
+                self.shape.dim(1),
+                bytemuck::pod_collect_to_vec(bytes),
+            )
+            .dequant(),
+            DType::Q8 => {
+                Q8::from_blocks(self.shape.numel(), bytemuck::pod_collect_to_vec(bytes)).dequant()
             }
             _ => bytemuck::pod_collect_to_vec(bytes),
         }
@@ -133,6 +174,8 @@ impl Tensor {
     fn device_bytes(&self) -> usize {
         match self.dtype {
             DType::Q4 => Q4::device_bytes(self.shape.numel()),
+            DType::Q8 => Q8::device_bytes(self.shape.numel()),
+            DType::Q40 => Q40::device_bytes(self.shape.numel()),
             _ => self.shape.numel() * 4,
         }
     }
@@ -307,8 +350,10 @@ impl Tensor {
                 "narrow_rows needs a rank-2 tensor".into(),
             ));
         }
-        if self.dtype == DType::Q4 {
-            return Err(ForgeError::Shape("narrow_rows on a q4 tensor".into()));
+        if matches!(self.dtype, DType::Q4 | DType::Q8 | DType::Q40) {
+            return Err(ForgeError::Shape(
+                "narrow_rows on a quantized tensor".into(),
+            ));
         }
         let (rows, cols) = (self.shape.dim(0), self.shape.dim(1));
         if start + count > rows {

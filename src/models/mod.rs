@@ -112,6 +112,8 @@ impl<'a> Weights<'a> {
     ) -> Result<Tensor> {
         match self.checked(name, shape)? {
             (shape, Body::Q4(q)) => Tensor::from_q4(&q, shape, device),
+            (shape, Body::Q8(q)) => Tensor::from_q8(&q, shape, device),
+            (shape, Body::Q40(q)) => Tensor::from_q40(&q, shape, device),
             (shape, Body::F32(data)) => Tensor::from_f32(&data, shape, device),
         }
     }
@@ -126,6 +128,8 @@ impl<'a> Weights<'a> {
     ) -> Result<Embedding> {
         match self.checked(name, Some(&[vocab, d]))?.1 {
             Body::Q4(q) => Embedding::from_q4_wte(&q, vocab, d, wpe, device),
+            Body::Q8(q) => Embedding::from_q8_wte(&q, vocab, d, wpe, device),
+            Body::Q40(q) => Embedding::from_host_wte(&q.dequant(), vocab, d, wpe, device),
             Body::F32(data) => Embedding::from_host_wte(&data, vocab, d, wpe, device),
         }
     }

@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use super::{WgpuContext, linear_grid};
+use crate::dtype::DType;
 use crate::tensor::WgpuStorage;
 
 pub fn alloc_storage(ctx: &Arc<WgpuContext>, numel: usize) -> WgpuStorage {
@@ -78,7 +79,7 @@ pub fn gelu(x: &WgpuStorage, n: usize) -> WgpuStorage {
 pub fn matmul(
     a: &WgpuStorage,
     b: &WgpuStorage,
-    b_q4: bool,
+    b_dtype: DType,
     bias: Option<&WgpuStorage>,
     m: usize,
     k: usize,
@@ -92,7 +93,8 @@ pub fn matmul(
 ) -> WgpuStorage {
     let out = alloc(&a.ctx, batch * m * n);
     matmul_into(
-        &out, a, b, b_q4, bias, m, k, n, batch, a_stride, b_stride, trans_a, trans_b, alpha, 0, n,
+        &out, a, b, b_dtype, bias, m, k, n, batch, a_stride, b_stride, trans_a, trans_b, alpha, 0,
+        n,
     );
     out
 }
@@ -105,7 +107,7 @@ pub fn matmul_into(
     out: &WgpuStorage,
     a: &WgpuStorage,
     b: &WgpuStorage,
-    b_q4: bool,
+    b_dtype: DType,
     bias: Option<&WgpuStorage>,
     m: usize,
     k: usize,
@@ -134,8 +136,13 @@ pub fn matmul_into(
     } else {
         batch * a_stride
     };
+    let b_q4 = b_dtype == DType::Q4;
     let b_binding = if b_q4 {
         (b.buffer(), 0, crate::dtype::Q4::device_bytes(k * n))
+    } else if b_dtype == DType::Q8 {
+        (b.buffer(), 0, crate::dtype::Q8::device_bytes(k * n))
+    } else if b_dtype == DType::Q40 {
+        (b.buffer(), 0, crate::dtype::Q40::device_bytes(k * n))
     } else if b_stride == 0 {
         // Physical element count of one B; with b_rows the logical (k or n)
         // undercounts, but an unbatched B is always bound whole below.
@@ -157,8 +164,27 @@ pub fn matmul_into(
         n_out as u32,
         trans_a as u32,
     ];
-    if b_q4 && batch == 1 && m <= 4 && !trans_a && (if trans_b { k % 8 } else { n % 8 }) == 0 {
-        q4_gemv_into(
+    let fast = if b_q4 {
+        Some("q4_gemv")
+    } else if b_dtype == DType::Q8 && trans_b {
+        Some("q8_gemv")
+    } else if b_dtype == DType::Q40 && !trans_b && n.is_multiple_of(32) {
+        Some(if ctx.subgroups {
+            "q40_gemv_sg"
+        } else {
+            "q40_gemv"
+        })
+    } else {
+        None
+    };
+    if let Some(kernel) = fast
+        && batch == 1
+        && m <= 4
+        && !trans_a
+        && (if trans_b { k % 8 } else { n % 8 }) == 0
+    {
+        quant_gemv_into(
+            kernel,
             out,
             a,
             b_binding,
@@ -178,7 +204,7 @@ pub fn matmul_into(
             out,
             a,
             b_binding,
-            b_q4,
+            b_dtype,
             bias_binding,
             a_numel,
             &params,
@@ -193,7 +219,13 @@ pub fn matmul_into(
         return;
     }
     ctx.dispatch(
-        if b_q4 { "matmul_q4" } else { "matmul" },
+        match b_dtype {
+            DType::Q4 => "matmul_q4",
+            DType::Q8 => "matmul_q8",
+            DType::Q40 if !trans_b && n.is_multiple_of(32) => "q40_matmul",
+            DType::Q40 => "matmul_q40",
+            _ => "matmul",
+        },
         &params,
         &[
             bind(a, a_numel),
@@ -257,7 +289,7 @@ fn gemv_into(
     out: &WgpuStorage,
     a: &WgpuStorage,
     b_binding: (&wgpu::Buffer, usize, usize),
-    b_q4: bool,
+    b_dtype: DType,
     bias_binding: (&wgpu::Buffer, usize, usize),
     a_numel: usize,
     matmul_params: &[u32; 12],
@@ -282,7 +314,12 @@ fn gemv_into(
         (nsplit * nrowblk) as u32,
         batch as u32,
     );
-    let kernel = if b_q4 { "gemv_q4" } else { "gemv" };
+    let kernel = match b_dtype {
+        DType::Q4 => "gemv_q4",
+        DType::Q8 => "gemv_q8",
+        DType::Q40 => "gemv_q40",
+        _ => "gemv",
+    };
     if nsplit == 1 {
         ctx.dispatch(
             kernel,
@@ -337,7 +374,8 @@ fn gemv_into(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn q4_gemv_into(
+fn quant_gemv_into(
+    kernel: &'static str,
     out: &WgpuStorage,
     a: &WgpuStorage,
     b_binding: (&wgpu::Buffer, usize, usize),
@@ -351,7 +389,9 @@ fn q4_gemv_into(
     n_out: usize,
 ) {
     let ctx = &a.ctx;
-    let blocks = if trans_b {
+    let blocks = if kernel.starts_with("q40_gemv") {
+        n / 32
+    } else if trans_b {
         n.div_ceil(GEMV_COLS)
     } else {
         n.div_ceil(8 * GEMV_COLS)
@@ -378,7 +418,7 @@ fn q4_gemv_into(
     let grid = (blocks as u32, nsplit as u32, 1);
     if nsplit == 1 {
         ctx.dispatch(
-            "q4_gemv",
+            kernel,
             &params,
             &[
                 bind(a, m * k),
@@ -392,7 +432,7 @@ fn q4_gemv_into(
     }
     let partials = alloc(ctx, nsplit * m * n);
     ctx.dispatch(
-        "q4_gemv",
+        kernel,
         &params,
         &[
             bind(a, m * k),
@@ -501,7 +541,7 @@ pub fn layernorm(
 pub fn embedding(
     ids: &WgpuStorage,
     chunks: &[(&WgpuStorage, usize)], // (buffer, rows in this chunk)
-    q4: bool,
+    dtype: DType,
     chunk_rows: usize,
     wpe: Option<&WgpuStorage>,
     t: usize,
@@ -523,13 +563,19 @@ pub fn embedding(
     };
     for (i, (chunk, rows)) in chunks.iter().enumerate() {
         let row_start = i * chunk_rows;
-        let table = if q4 {
+        let table = if dtype == DType::Q4 {
             (chunk.buffer(), 0, crate::dtype::Q4::device_bytes(rows * c))
+        } else if dtype == DType::Q8 {
+            (chunk.buffer(), 0, crate::dtype::Q8::device_bytes(rows * c))
         } else {
             bind(chunk, rows * c)
         };
         ctx.dispatch(
-            if q4 { "embedding_q4" } else { "embedding" },
+            match dtype {
+                DType::Q4 => "embedding_q4",
+                DType::Q8 => "embedding_q8",
+                _ => "embedding",
+            },
             &[
                 t as u32,
                 c as u32,

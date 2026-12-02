@@ -3,7 +3,7 @@
 //!
 //!   cargo run --release --example bench -- --model assets/shakespeare_char
 //!
-//! Flags: [--model DIR] [--tokens N] [--warmup N] [--runs N] [--prompt "..."]
+//! Flags: [--model DIR] [--prompt-tokens N] [--tokens N] [--warmup N] [--runs N] [--prompt "..."]
 //!
 //! It reports two phases separately because they are bounded by different
 //! things. **Prompt encode** runs `t` positions through one forward pass — wide
@@ -108,7 +108,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "char" => "ROMEO:\nWhat light through yonder window breaks?".into(),
         _ => "The old lighthouse keeper".into(),
     });
-    let ids = tokenizer.encode(&prompt)?;
+    let mut ids = tokenizer.encode(&prompt)?;
+    if let Some(n) = get("--prompt-tokens") {
+        let n: usize = n.parse().expect("--prompt-tokens");
+        let raw = std::fs::read("data/tinyshakespeare.ids")?;
+        ids = raw
+            .chunks_exact(4)
+            .take(n)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+    }
 
     println!("== forge bench");
     println!("  device      {}", device.describe());
