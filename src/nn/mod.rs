@@ -80,19 +80,63 @@ impl Embedding {
         wpe: Tensor,
         device: &crate::device::Device,
     ) -> Result<Self> {
-        if matches!(device, crate::device::Device::Cpu) {
-            return Self::from_host_wte(&wte.dequant(), vocab, n_embd, wpe, device);
-        }
         let group = crate::dtype::Q4_GROUP;
+        Self::from_quant_wte(
+            vocab,
+            n_embd,
+            wpe,
+            device,
+            group,
+            crate::dtype::Q4::device_bytes,
+            || wte.dequant(),
+            |start, len, shape, device| Tensor::from_q4(&wte.slice(start, len), shape, device),
+        )
+    }
+
+    pub fn from_q8_wte(
+        wte: &crate::dtype::Q8,
+        vocab: usize,
+        n_embd: usize,
+        wpe: Tensor,
+        device: &crate::device::Device,
+    ) -> Result<Self> {
+        let group = crate::dtype::Q8_GROUP;
+        Self::from_quant_wte(
+            vocab,
+            n_embd,
+            wpe,
+            device,
+            group,
+            crate::dtype::Q8::device_bytes,
+            || wte.dequant(),
+            |start, len, shape, device| Tensor::from_q8(&wte.slice(start, len), shape, device),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_quant_wte(
+        vocab: usize,
+        n_embd: usize,
+        wpe: Tensor,
+        device: &crate::device::Device,
+        group: usize,
+        device_bytes: fn(usize) -> usize,
+        dequant: impl FnOnce() -> Vec<f32>,
+        chunk: impl Fn(usize, usize, [usize; 2], &crate::device::Device) -> Result<Tensor>,
+    ) -> Result<Self> {
+        if matches!(device, crate::device::Device::Cpu) {
+            return Self::from_host_wte(&dequant(), vocab, n_embd, wpe, device);
+        }
         let unit = group / gcd(n_embd, group);
-        let fit = device.max_binding_bytes() / crate::dtype::Q4::device_bytes(unit * n_embd);
+        let fit = device.max_binding_bytes() / device_bytes(unit * n_embd);
         let chunk_rows = (fit.max(1) * unit).min(vocab);
         let mut chunks = Vec::new();
         let mut start = 0usize;
         while start < vocab {
             let rows = chunk_rows.min(vocab - start);
-            chunks.push(Tensor::from_q4(
-                &wte.slice(start * n_embd, rows * n_embd),
+            chunks.push(chunk(
+                start * n_embd,
+                rows * n_embd,
                 [rows, n_embd],
                 device,
             )?);

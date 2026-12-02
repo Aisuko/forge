@@ -78,11 +78,10 @@ fn bits_are_bits() {
     // An untrained model is near-uniform, so every position should sit close to
     // log2(vocab) — the entropy of a fair guess over 11 symbols.
     let uniform = (11f32).log2();
-    for i in 1..ids.len() {
+    for (i, &bits) in s.bits.iter().enumerate().take(ids.len()).skip(1) {
         assert!(
-            (s.bits[i] - uniform).abs() < 1.5,
-            "position {i}: {} bits, expected near {uniform} for an untrained model",
-            s.bits[i]
+            (bits - uniform).abs() < 1.5,
+            "position {i}: {bits} bits, expected near {uniform} for an untrained model"
         );
     }
 

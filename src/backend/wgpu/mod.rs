@@ -21,12 +21,44 @@ const Q4_BVAL: &str = "    let base = (i >> 6u) * 10u;
     let q = (b[base + 2u + ((i & 63u) >> 3u)] >> ((i & 7u) * 4u)) & 15u;
     return f32(q) * bitcast<f32>(b[base]) + bitcast<f32>(b[base + 1u]);";
 
+const Q8_BVAL: &str = "    let base = (i >> 5u) * 9u;
+    let w = b[base + 1u + ((i & 31u) >> 2u)];
+    let q = extractBits(bitcast<i32>(w), (i & 3u) * 8u, 8u);
+    return f32(q) * unpack2x16float(b[base]).x;";
+
+const Q40_REDUCE_SG: &str = include_str!("../../../shaders/q40_reduce_sg.wgsl");
+
+const Q40_BVAL: &str = "    let cols = select(p.n, p.k, p.trans_b == 1u);
+    let rows = (p.k * p.n) / cols;
+    let r = i / cols;
+    let c = i % cols;
+    let w = b[(c >> 5u) * rows * 4u + r * 4u + ((c & 31u) >> 3u)];
+    let q = (w >> ((c & 7u) * 4u)) & 15u;
+    let si = (c >> 5u) * rows + r;
+    let d = unpack2x16float(b[(rows * cols) / 8u + (si >> 1u)])[si & 1u];
+    return f32(i32(q) - 8) * d;";
+
+const PARITY_TESTED: &[&str] = &[
+    "matmul",
+    "gemv",
+    "q4_gemv",
+    "q8_gemv",
+    "q40_gemv",
+    "embedding",
+];
+
 const SHADERS_CORE: &[(&str, &str)] = &[
     ("add", include_str!("../../../shaders/add.wgsl")),
     ("gelu", include_str!("../../../shaders/gelu.wgsl")),
     ("matmul", include_str!("../../../shaders/matmul.wgsl")),
     ("gemv", include_str!("../../../shaders/gemv.wgsl")),
     ("q4_gemv", include_str!("../../../shaders/q4_gemv.wgsl")),
+    ("q8_gemv", include_str!("../../../shaders/q8_gemv.wgsl")),
+    (
+        "q40_matmul",
+        include_str!("../../../shaders/q40_matmul.wgsl"),
+    ),
+    ("q40_gemv", include_str!("../../../shaders/q40_gemv.wgsl")),
     (
         "gemv_reduce",
         include_str!("../../../shaders/gemv_reduce.wgsl"),
@@ -198,6 +230,8 @@ pub struct WgpuContext {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub adapter_info: wgpu::AdapterInfo,
+    pub subgroups: bool,
+    trusted: bool,
     pipelines: Mutex<HashMap<&'static str, Kernel>>,
     counters: Counters,
     pool: Mutex<Pool>,
@@ -245,10 +279,20 @@ impl WgpuContext {
             .await
             .map_err(|e| ForgeError::Wgpu(format!("no adapter: {e}")))?;
         let adapter_info = adapter.get_info();
+        let limits = adapter.limits();
+        let subgroups = adapter.features().contains(wgpu::Features::SUBGROUP)
+            && limits.min_subgroup_size >= 4
+            && limits.max_subgroup_size <= 64
+            && std::env::var_os("FORGE_NO_SUBGROUPS").is_none();
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("forge"),
-                required_limits: adapter.limits(),
+                required_limits: limits,
+                required_features: if subgroups {
+                    wgpu::Features::SUBGROUP
+                } else {
+                    wgpu::Features::empty()
+                },
                 ..Default::default()
             })
             .await
@@ -257,6 +301,8 @@ impl WgpuContext {
             device,
             queue,
             adapter_info,
+            subgroups,
+            trusted: std::env::var_os("FORGE_TRUSTED_SHADERS").is_some(),
             pipelines: Mutex::new(HashMap::new()),
             counters: Counters::default(),
             pool: Mutex::new(Pool::default()),
@@ -336,24 +382,52 @@ impl WgpuContext {
         cache
             .entry(name)
             .or_insert_with(|| {
-                let base = name.strip_suffix("_q4").unwrap_or(name);
+                let base = name
+                    .strip_suffix("_sg")
+                    .or_else(|| name.strip_suffix("_q4"))
+                    .or_else(|| name.strip_suffix("_q8"))
+                    .or_else(|| name.strip_suffix("_q40"))
+                    .unwrap_or(name);
                 let src = SHADERS_CORE
                     .iter()
                     .chain(SHADERS_TRAIN)
                     .find(|(n, _)| *n == base)
                     .unwrap_or_else(|| panic!("unknown shader {name}"))
                     .1;
-                let src = if base == name {
+                let src = if name.ends_with("_sg") {
+                    let (main, _) = src.split_once("//REDUCE").unwrap();
+                    format!(
+                        "{}{}",
+                        main.replace(
+                            "//EXTRA",
+                            "    @builtin(subgroup_size) sgs: u32,\n    @builtin(subgroup_invocation_id) sgi: u32,"
+                        ),
+                        Q40_REDUCE_SG
+                    )
+                } else if base == name {
                     src.to_string()
+                } else if name.ends_with("_q40") {
+                    src.replace(F32_B, Q4_B).replace(F32_BVAL, Q40_BVAL)
+                } else if name.ends_with("_q8") {
+                    src.replace(F32_B, Q4_B).replace(F32_BVAL, Q8_BVAL)
                 } else {
                     src.replace(F32_B, Q4_B).replace(F32_BVAL, Q4_BVAL)
                 };
-                let module = self
-                    .device
-                    .create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some(name),
-                        source: wgpu::ShaderSource::Wgsl(src.into()),
-                    });
+                let desc = wgpu::ShaderModuleDescriptor {
+                    label: Some(name),
+                    source: wgpu::ShaderSource::Wgsl(src.into()),
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                let module = if self.trusted && PARITY_TESTED.iter().any(|p| name.starts_with(p)) {
+                    unsafe {
+                        self.device
+                            .create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked())
+                    }
+                } else {
+                    self.device.create_shader_module(desc)
+                };
+                #[cfg(target_arch = "wasm32")]
+                let module = self.device.create_shader_module(desc);
                 let pipeline =
                     self.device
                         .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {

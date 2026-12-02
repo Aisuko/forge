@@ -793,7 +793,7 @@ impl Gpt2 {
     }
 
     pub fn save_fzm(&self, path: impl AsRef<Path>) -> Result<()> {
-        use crate::serialization::fzm::{FzmDtype, FzmManifest, save_fzm_v2};
+        use crate::serialization::fzm::{FzmDtype, FzmManifest, save_fzm_v2_with};
         let c = &self.config;
         let config = serde_json::json!({
             "n_layer": c.n_layer,
@@ -805,7 +805,20 @@ impl Gpt2 {
             "eos_token_id": c.eos_token_id,
         });
         let manifest = FzmManifest::new(ARCHITECTURE, config);
-        save_fzm_v2(path, &manifest, &self.save_entries()?, FzmDtype::Q4, &[])
+        let dtype_of = |name: &str, shape: &[usize]| match (name, shape.len()) {
+            ("wte.weight", _) => FzmDtype::Q8,
+            ("wpe.weight", _) | (_, 1) => FzmDtype::F32,
+            (_, 2) if crate::dtype::Q40::supports(shape[1]) => FzmDtype::Q40,
+            _ => FzmDtype::Q4,
+        };
+        save_fzm_v2_with(
+            path,
+            &manifest,
+            &self.save_entries()?,
+            FzmDtype::Q4,
+            &dtype_of,
+            &[],
+        )
     }
 
     pub fn save_checkpoint(&self, path: impl AsRef<Path>) -> Result<()> {

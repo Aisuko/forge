@@ -19,9 +19,9 @@ pub(crate) fn cpu_u32(t: &Tensor) -> Result<&[u32]> {
 }
 
 pub(crate) fn gpu_storage(t: &Tensor) -> Result<&WgpuStorage> {
-    if t.dtype() == DType::Q4 {
+    if matches!(t.dtype(), DType::Q4 | DType::Q8 | DType::Q40) {
         return Err(ForgeError::Shape(
-            "q4 tensors are only matmul weights".into(),
+            "quantized tensors are only matmul weights".into(),
         ));
     }
     gpu_weight(t)
@@ -109,8 +109,9 @@ pub fn matmul(a: &Tensor, b: &Tensor, bias: Option<&Tensor>, spec: MatmulSpec) -
     let (batch_a, ad0, ad1) = rank23_dims(a, "A")?;
     let (m, k) = if spec.trans_a { (ad1, ad0) } else { (ad0, ad1) };
     let (batch_b, bd0_phys, bd1) = rank23_dims(b, "B")?;
-    let b_q4 = b.dtype() == DType::Q4;
-    if b_q4 && (batch_b.is_some() || spec.b_rows.is_some()) {
+    let b_dtype = b.dtype();
+    let b_q = matches!(b_dtype, DType::Q4 | DType::Q8 | DType::Q40);
+    if b_q && (batch_b.is_some() || spec.b_rows.is_some()) {
         return Err(ForgeError::Shape(
             "q4 matmul B must be a whole rank-2 weight".into(),
         ));
@@ -183,7 +184,7 @@ pub fn matmul(a: &Tensor, b: &Tensor, bias: Option<&Tensor>, spec: MatmulSpec) -
             Storage::Wgpu(gpu::ops::matmul(
                 gpu_storage(a)?,
                 gpu_weight(b)?,
-                b_q4,
+                b_dtype,
                 bias,
                 m,
                 k,
@@ -399,7 +400,7 @@ pub fn embedding_chunked(
             Storage::Wgpu(gpu::ops::embedding(
                 gpu_storage(ids)?,
                 &gpu_chunks,
-                chunks[0].dtype() == DType::Q4,
+                chunks[0].dtype(),
                 chunk_rows,
                 wpe,
                 t,
@@ -493,7 +494,7 @@ pub fn matmul_chunked_transb(a: &Tensor, chunks: &[Tensor], alpha: f32) -> Resul
                     &out,
                     gpu_storage(a)?,
                     gpu_weight(ch)?,
-                    ch.dtype() == DType::Q4,
+                    ch.dtype(),
                     None,
                     m,
                     k,

@@ -3,7 +3,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::dtype::{Q4, Q4_GROUP};
+use crate::dtype::{Q4, Q4_GROUP, Q8, Q8_GROUP, Q40, Q40_GROUP};
 use crate::error::{ForgeError, Result};
 
 const MAGIC_V1: &[u8; 4] = b"FZM1";
@@ -20,6 +20,8 @@ pub enum FzmDtype {
     Q4,
     F32,
     Bf16,
+    Q8,
+    Q40,
 }
 
 impl FzmDtype {
@@ -28,6 +30,8 @@ impl FzmDtype {
             FzmDtype::Q4 => 0,
             FzmDtype::F32 => 1,
             FzmDtype::Bf16 => 2,
+            FzmDtype::Q8 => 3,
+            FzmDtype::Q40 => 4,
         }
     }
 
@@ -36,6 +40,8 @@ impl FzmDtype {
             0 => Ok(FzmDtype::Q4),
             1 => Ok(FzmDtype::F32),
             2 => Ok(FzmDtype::Bf16),
+            3 => Ok(FzmDtype::Q8),
+            4 => Ok(FzmDtype::Q40),
             _ => Err(ForgeError::Fzm(format!("unknown dtype code {code}"))),
         }
     }
@@ -45,6 +51,8 @@ impl FzmDtype {
             FzmDtype::Q4 => "q4",
             FzmDtype::F32 => "f32",
             FzmDtype::Bf16 => "bf16",
+            FzmDtype::Q8 => "q8_0",
+            FzmDtype::Q40 => "q4_0",
         }
     }
 }
@@ -95,6 +103,8 @@ impl FzmManifest {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Body {
     Q4(Q4),
+    Q8(Q8),
+    Q40(Q40),
     F32(Vec<f32>),
 }
 
@@ -102,6 +112,8 @@ impl Body {
     pub fn into_f32(self) -> Vec<f32> {
         match self {
             Body::Q4(q) => q.dequant(),
+            Body::Q8(q) => q.dequant(),
+            Body::Q40(q) => q.dequant(),
             Body::F32(v) => v,
         }
     }
@@ -163,6 +175,26 @@ fn put_q4(out: &mut Vec<u8>, name: &str, data: &[f32]) -> Result<()> {
     Ok(())
 }
 
+fn put_q8(out: &mut Vec<u8>, name: &str, data: &[f32]) -> Result<()> {
+    out.extend_from_slice(&(Q8_GROUP as u32).to_le_bytes());
+    out.extend_from_slice(&u32_len(name, Q8::groups(data.len()))?);
+    Q8::quantize(data).write_fzm(out);
+    Ok(())
+}
+
+fn put_q40(out: &mut Vec<u8>, name: &str, shape: &[usize], data: &[f32]) -> Result<()> {
+    let cols = shape.last().copied().unwrap_or(0);
+    if shape.len() != 2 || !Q40::supports(cols) {
+        return Err(ForgeError::Fzm(format!(
+            "{name}: q4_0 needs a rank-2 shape with columns divisible by {Q40_GROUP}, got {shape:?}"
+        )));
+    }
+    out.extend_from_slice(&(Q40_GROUP as u32).to_le_bytes());
+    out.extend_from_slice(&u32_len(name, data.len() / Q40_GROUP)?);
+    Q40::quantize(data, shape[0], cols).write_fzm(out);
+    Ok(())
+}
+
 fn bf16(x: f32) -> u16 {
     let b = x.to_bits();
     if x.is_nan() {
@@ -195,6 +227,16 @@ pub fn encode_fzm_v2(
     dtype: FzmDtype,
     assets: &[(String, Vec<u8>)],
 ) -> Result<Vec<u8>> {
+    encode_fzm_v2_with(manifest, entries, dtype, &|_, _| dtype, assets)
+}
+
+pub fn encode_fzm_v2_with(
+    manifest: &FzmManifest,
+    entries: &[(String, Vec<usize>, Vec<f32>)],
+    dtype: FzmDtype,
+    dtype_of: &dyn Fn(&str, &[usize]) -> FzmDtype,
+    assets: &[(String, Vec<u8>)],
+) -> Result<Vec<u8>> {
     let mut manifest = manifest.clone();
     manifest.format = "fzm".into();
     manifest.version = 2;
@@ -223,9 +265,12 @@ pub fn encode_fzm_v2(
     out.extend_from_slice(&u32_len("tensor count", entries.len())?);
     for (name, shape, data) in entries {
         put_name_shape(&mut out, name, shape, data.len())?;
+        let dtype = dtype_of(name, shape);
         out.push(dtype.code());
         match dtype {
             FzmDtype::Q4 => put_q4(&mut out, name, data)?,
+            FzmDtype::Q8 => put_q8(&mut out, name, data)?,
+            FzmDtype::Q40 => put_q40(&mut out, name, shape, data)?,
             FzmDtype::F32 => {
                 out.extend_from_slice(&[0; 8]);
                 for &x in data {
@@ -253,6 +298,20 @@ pub fn save_fzm_v2(
     write_file(
         path.as_ref(),
         &encode_fzm_v2(manifest, entries, dtype, assets)?,
+    )
+}
+
+pub fn save_fzm_v2_with(
+    path: impl AsRef<Path>,
+    manifest: &FzmManifest,
+    entries: &[(String, Vec<usize>, Vec<f32>)],
+    dtype: FzmDtype,
+    dtype_of: &dyn Fn(&str, &[usize]) -> FzmDtype,
+    assets: &[(String, Vec<u8>)],
+) -> Result<()> {
+    write_file(
+        path.as_ref(),
+        &encode_fzm_v2_with(manifest, entries, dtype, dtype_of, assets)?,
     )
 }
 
@@ -317,6 +376,21 @@ fn read_tensor_header(bytes: &[u8], pos: &mut usize, version: u32) -> Result<Ten
             "{name}: q4 group size {group_size} x {n_groups} groups does not fit {numel} elements"
         )));
     }
+    if dtype == FzmDtype::Q8 && (group_size != Q8_GROUP || n_groups != Q8::groups(numel)) {
+        return Err(ForgeError::Fzm(format!(
+            "{name}: q8 group size {group_size} x {n_groups} groups does not fit {numel} elements"
+        )));
+    }
+    if dtype == FzmDtype::Q40
+        && (group_size != Q40_GROUP
+            || shape.len() != 2
+            || !Q40::supports(shape[1])
+            || n_groups != numel / Q40_GROUP)
+    {
+        return Err(ForgeError::Fzm(format!(
+            "{name}: q4_0 group size {group_size} x {n_groups} groups does not fit shape {shape:?}"
+        )));
+    }
     Ok(TensorHeader {
         name,
         shape,
@@ -335,6 +409,14 @@ fn tensor_body<'a>(
             take(bytes, pos, Q4::groups(h.numel) * 8)?,
             take(bytes, pos, h.numel.div_ceil(2))?,
         )),
+        FzmDtype::Q8 => Ok((
+            take(bytes, pos, Q8::groups(h.numel) * 2)?,
+            take(bytes, pos, h.numel)?,
+        )),
+        FzmDtype::Q40 => Ok((
+            take(bytes, pos, h.numel / Q40_GROUP * 2)?,
+            take(bytes, pos, h.numel / 2)?,
+        )),
         FzmDtype::F32 => Ok((take(bytes, pos, bytes_for(&h.name, h.numel, 4)?)?, &[])),
         FzmDtype::Bf16 => Ok((take(bytes, pos, bytes_for(&h.name, h.numel, 2)?)?, &[])),
     }
@@ -344,6 +426,8 @@ fn read_tensor_body(bytes: &[u8], pos: &mut usize, h: &TensorHeader) -> Result<B
     let (a, b) = tensor_body(bytes, pos, h)?;
     Ok(match h.dtype {
         FzmDtype::Q4 => Body::Q4(Q4::from_fzm(h.numel, a, b)),
+        FzmDtype::Q8 => Body::Q8(Q8::from_fzm(h.numel, a, b)),
+        FzmDtype::Q40 => Body::Q40(Q40::from_fzm(h.shape[0], h.shape[1], a, b)),
         FzmDtype::F32 => Body::F32(
             a.chunks_exact(4)
                 .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
@@ -535,6 +619,7 @@ mod tests {
             (FzmDtype::Q4, 0.15),
             (FzmDtype::F32, 0.0),
             (FzmDtype::Bf16, 1e-2),
+            (FzmDtype::Q8, 0.02),
         ] {
             let bytes = encode_fzm_v2(&manifest, &entries, dtype, &[]).unwrap();
             assert!(is_fzm(&bytes));
